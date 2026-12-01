@@ -1187,12 +1187,15 @@
       if (heroFeaturedItem) toggleWatchlist(heroFeaturedItem.title_id);
     }
 
+    let isStartingStream = false;
+
     async function startStream(titleId) {
-      if (!activeProfile) return;
+      if (!activeProfile || isStartingStream) return;
+      isStartingStream = true;
       try {
         const res = await fetch('/api/sessions/start', {
           method: 'POST',
-          headers: {'Content-Type': 'application/json'},
+          headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             account_id: activeProfile.account_id,
             profile_id: activeProfile.profile_id,
@@ -1203,7 +1206,6 @@
         const json = await res.json();
         if (json.success) {
           notifyToast(json.message);
-          await new promise(resolve => setTimeout(resolve, 500));
           await fetchProfiles();
           fetchCatalog();
         } else {
@@ -1211,6 +1213,8 @@
         }
       } catch (err) {
         notifyToast(`Connection error: ${err.message}`);
+      } finally {
+        isStartingStream = false;
       }
     }
 
