@@ -1203,6 +1203,7 @@
         const json = await res.json();
         if (json.success) {
           notifyToast(json.message);
+          await new promise(resolve => setTimeout(resolve, 500));
           await fetchProfiles();
           fetchCatalog();
         } else {
