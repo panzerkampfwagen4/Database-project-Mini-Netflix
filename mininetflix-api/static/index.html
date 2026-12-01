@@ -520,6 +520,7 @@
           <div id="accounts-table-viewport"></div>
         </div>
       </div>
+    </div>
 
     <!-- VIEW 4: RULES AUDIT -->
     <div id="view-audit" class="tab-pane">
@@ -1352,20 +1353,7 @@
     async function renderAccountView() {
       if (!activeProfile) return;
       if (!activeAccountId) return;
-      try {
-          const res = await fetch('/api/accounts', {
-            headers: {
-              'X-Account-ID': String(activeAccountId)
-            }
-          });
-          const json = await res.json();
-          if (json.success && json.data) {
-            accountsStore = json.data;
-            renderAccountView();
-          }
-        } catch (err) {
-          console.error('Error fetching accounts:', err);
-        }
+      if (!activeProfile || !activeAccountId) return;
 
       const account = accountsStore.find(a => a.account_id === activeProfile.account_id) || {
         account_id: activeProfile.account_id,
