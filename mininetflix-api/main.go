@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"crypto/rand"
 	"database/sql"
 	_ "embed"
@@ -540,8 +539,7 @@ func createMovieHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := context.Background()
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(r.Context(), nil)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Transaction initiation failed")
 		return
@@ -549,12 +547,12 @@ func createMovieHandler(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	var titleID, mediaID string
-	if err := tx.QueryRow("SELECT UUID(), UUID()").Scan(&titleID, &mediaID); err != nil {
+	if err := tx.QueryRowContext(r.Context(), "SELECT UUID(), UUID()").Scan(&titleID, &mediaID); err != nil {
 		writeError(w, http.StatusInternalServerError, "UUID generation error")
 		return
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(r.Context(), `
 		INSERT INTO catalog_title (title_id, minimum_tier_id, title_name, maturity_rating, content_type, synopsis)
 		VALUES (?, ?, ?, ?, 'Movie', ?)
 	`, titleID, req.MinimumTierID, req.TitleName, req.MaturityRating, req.Synopsis)
@@ -563,7 +561,7 @@ func createMovieHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(r.Context(), `
 		INSERT INTO streamable_media_unit (media_unit_id, duration_seconds, video_resolution, is_demo_or_trailer, storage_asset_url)
 		VALUES (?, ?, ?, FALSE, ?)
 	`, mediaID, req.DurationSeconds, req.VideoResolution, req.StorageAssetURL)
@@ -572,7 +570,7 @@ func createMovieHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(r.Context(), `
 		INSERT INTO movie_title (title_id, media_unit_id)
 		VALUES (?, ?)
 	`, titleID, mediaID)
@@ -854,14 +852,24 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ctx := r.Context()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Transaction initiation failed")
+		return
+	}
+	defer tx.Rollback()
+
+	// 1. Lock the parent account row to serialize concurrent stream requests for this account
 	var maxStreams int
 	var rawStatus string
 	var currentTierID int
-	err := db.QueryRow(`
+	err = tx.QueryRowContext(ctx, `
 		SELECT st.max_concurrent_streams, a.billing_status, a.current_tier_id
 		FROM account a
 		JOIN subscription_tier st ON a.current_tier_id = st.tier_id
 		WHERE a.account_id = ?
+		FOR UPDATE
 	`, req.AccountID).Scan(&maxStreams, &rawStatus, &currentTierID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "Account or tier not found")
@@ -881,7 +889,7 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 	if req.TitleID != "" {
 		var minTier int
 		var maturityRating string
-		if err := db.QueryRow(`SELECT minimum_tier_id, maturity_rating FROM catalog_title WHERE title_id = ?`, req.TitleID).Scan(&minTier, &maturityRating); err == nil {
+		if err := tx.QueryRowContext(ctx, `SELECT minimum_tier_id, maturity_rating FROM catalog_title WHERE title_id = ?`, req.TitleID).Scan(&minTier, &maturityRating); err == nil {
 			if minTier > currentTierID {
 				writeError(w, http.StatusForbidden, fmt.Sprintf(
 					"Access Denied (BR-01): Title requires %s plan (Account is currently on %s plan). Please upgrade in Account & Billing.",
@@ -890,7 +898,7 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			var isKids bool
-			if err := db.QueryRow(`SELECT is_kids_profile FROM profile WHERE profile_id = ? AND account_id = ?`, req.ProfileID, req.AccountID).Scan(&isKids); err == nil && isKids {
+			if err := tx.QueryRowContext(ctx, `SELECT is_kids_profile FROM profile WHERE profile_id = ? AND account_id = ?`, req.ProfileID, req.AccountID).Scan(&isKids); err == nil && isKids {
 				if maturityRating == "R" || maturityRating == "NC-17" || maturityRating == "TV-MA" {
 					writeError(w, http.StatusForbidden, fmt.Sprintf(
 						"Access Denied (BR-03): Content rated %s is restricted on Kids profiles.", maturityRating,
@@ -901,8 +909,9 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 2. Count active sessions inside the locked transaction
 	var activeCount int
-	err = db.QueryRow(`
+	err = tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) 
 		FROM active_session 
 		WHERE account_id = ? AND UPPER(session_status) = 'ACTIVE'
@@ -920,7 +929,7 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var sessionID string
-	if err := db.QueryRow("SELECT UUID()").Scan(&sessionID); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT UUID()").Scan(&sessionID); err != nil {
 		writeError(w, http.StatusInternalServerError, "UUID generation error")
 		return
 	}
@@ -931,12 +940,12 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Support both prof_id and profile_id column naming conventions seamlessly
-	_, err = db.Exec(`
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO active_session (session_id, account_id, prof_id, ip_address, device_fingerprint, session_status)
 		VALUES (?, ?, ?, ?, ?, 'ACTIVE')
 	`, sessionID, req.AccountID, req.ProfileID, clientIP, req.DeviceFingerprint)
 	if err != nil && strings.Contains(err.Error(), "Unknown column") {
-		_, err = db.Exec(`
+		_, err = tx.ExecContext(ctx, `
 			INSERT INTO active_session (session_id, account_id, profile_id, ip_address, device_fingerprint, session_status)
 			VALUES (?, ?, ?, ?, ?, 'Active')
 		`, sessionID, req.AccountID, req.ProfileID, clientIP, req.DeviceFingerprint)
@@ -949,7 +958,7 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 	// If a title_id was played, log a watch_history entry so the user can rate the title
 	if req.TitleID != "" {
 		var mediaUnitID string
-		_ = db.QueryRow(`
+		_ = tx.QueryRowContext(ctx, `
 			SELECT COALESCE(
 				(SELECT mt.media_unit_id FROM movie_title mt WHERE mt.title_id = ? LIMIT 1),
 				(SELECT ep.media_unit_id FROM episode ep JOIN season s ON ep.season_id = s.season_id WHERE s.series_id = ? LIMIT 1)
@@ -957,11 +966,16 @@ func startSessionHandler(w http.ResponseWriter, r *http.Request) {
 		`, req.TitleID, req.TitleID).Scan(&mediaUnitID)
 
 		if mediaUnitID != "" {
-			_, _ = db.Exec(`
+			_, _ = tx.ExecContext(ctx, `
 				INSERT INTO watch_history (profile_id, media_unit_id, watched_at, playback_stop_seconds, is_completed)
 				VALUES (?, ?, NOW(), 120, TRUE)
 			`, req.ProfileID, mediaUnitID)
 		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		writeError(w, http.StatusInternalServerError, "Failed to commit streaming session")
+		return
 	}
 
 	writeJSON(w, http.StatusCreated, APIResponse{
